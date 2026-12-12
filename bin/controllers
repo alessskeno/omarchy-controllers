@@ -1,0 +1,569 @@
+#!/usr/bin/python3 -I
+"""Helper for the alessskeno.controllers Omarchy plugin.
+
+  controllers watch              print pads as one JSON line, again on every change
+  controllers events NODE        stream button and stick state of /dev/input/NODE
+  controllers rumble NODE        buzz a pad twice
+  controllers light LED PLAYER   light player number 1-4 on an xpad LED
+
+Needs no root and no network. It never grabs a pad, so games keep every press.
+Pad detection and the event stream follow avb7/omarchy-controller (MIT, see
+THIRD_PARTY_NOTICES.md). The only thing it ever sends a pad, besides rumble and
+its light, is 8BitDo's own battery query.
+"""
+
+import fcntl
+import glob
+import json
+import os
+import re
+import select
+import signal
+import struct
+import subprocess
+import sys
+import time
+
+SYSFS = "/sys"
+DEV = "/dev/input"
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+                     "alessskeno.controllers", "known.json")
+
+EV_KEY, EV_ABS, EV_FF = 0x01, 0x03, 0x15
+BTN_JOYSTICK, BTN_SOUTH = 0x120, 0x130
+ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_GAS, ABS_BRAKE = 0, 1, 2, 3, 4, 5, 9, 10
+ABS_HAT0X, ABS_HAT0Y = 16, 17
+FF_RUMBLE = 0x50
+
+EIGHTBITDO = "2dc8"
+BRANDS = {"054c": "playstation", "045e": "xbox", "057e": "nintendo", "28de": "steam", EIGHTBITDO: "8bitdo"}
+LEVELS = {"Full": 100, "High": 80, "Normal": 55, "Low": 20, "Critical": 5}
+
+EVENT = struct.Struct("llHHi")     # struct input_event, 64-bit
+ABSINFO = struct.Struct("iiiiii")  # value, minimum, maximum, fuzz, flat, resolution
+
+
+def read(path, default=""):
+    try:
+        with open(path, errors="replace") as handle:
+            return handle.read(4096).strip()
+    except OSError:
+        return default
+
+
+def emit(value):
+    sys.stdout.write(json.dumps(value, sort_keys=True) + "\n")
+    sys.stdout.flush()
+
+
+# ---------------------------------------------------------------- devices
+
+
+def has_bit(bitmap, bit):
+    """Whether `bit` is set in a sysfs capability bitmap ("7cdb000000000000 0 0")."""
+    words = bitmap.split()
+    index = len(words) - 1 - bit // 64
+    if index < 0:
+        return False
+    try:
+        return bool(int(words[index], 16) >> (bit % 64) & 1)
+    except ValueError:
+        return False
+
+
+def usb_device(path):
+    """The USB device directory a sysfs node hangs off, or None."""
+    path = os.path.realpath(path)
+    while len(path) > len(SYSFS) + 1:
+        if os.path.exists(os.path.join(path, "idVendor")):
+            return path
+        path = os.path.dirname(path)
+    return None
+
+
+def tidy(name):
+    """"8BitDo Ultimate 3C+ Wireless Controller" -> "8BitDo Ultimate 3C+"."""
+    short = re.sub(r"(\s+(wireless|controller|gamepad|dongle|receiver))+$", "", name.strip(), flags=re.I)
+    return (short or name.strip())[:80]
+
+
+def battery_of(percent, charging=False, full=False):
+    """What the panel gets to know about a battery; the percentage may be None."""
+    return {"percent": percent, "charging": charging, "full": full}
+
+
+def supply_reading(supply):
+    """The battery in one power_supply directory."""
+    status = read(os.path.join(supply, "status"))
+    capacity = read(os.path.join(supply, "capacity"))
+    percent = None
+    if capacity.isdigit():
+        percent = min(100, int(capacity))
+    elif read(os.path.join(supply, "capacity_level")) in LEVELS:
+        percent = LEVELS[read(os.path.join(supply, "capacity_level"))]
+    # A sleeping device reads as 0% with an unknown status until it first answers.
+    if percent == 0 and status in ("", "Unknown"):
+        percent = None
+    return battery_of(percent, status in ("Charging", "Full"), status == "Full")
+
+
+def pad_supplies(input_dir):
+    hid = os.path.realpath(os.path.join(input_dir, "device"))
+    found = []
+    for base in (hid, os.path.dirname(hid)):
+        found += sorted(glob.glob(os.path.join(base, "power_supply", "*")))
+    return found
+
+
+def light_for(usb):
+    """The xpad player LED of a USB pad and the player number it shows."""
+    for led in sorted(glob.glob(os.path.join(SYSFS, "class", "leds", "xpad*"))):
+        if usb and usb_device(led) == usb:
+            value = read(os.path.join(led, "brightness"), "0")
+            value = int(value) if value.isdigit() else 0
+            player = value - 1 if 2 <= value <= 5 else value - 5 if 6 <= value <= 9 else 0
+            return os.path.basename(led), player
+    return "", 0
+
+
+# The Ultimate 3C+ (2dc8:2069) has no battery in its gamepad reports. 8BitDo's
+# own software asks for its status on a vendor channel, and byte 21 of the answer
+# is the level. Query and layout as documented by ferloom/wireless-device-battery-monitor.
+#
+# On a cable the pad shows up itself, as 2dc8:2066. It answers the same query, but
+# nothing in the answer says "charging" or "full", so the cable is what tells. The
+# level follows the charging voltage then and reads far too high (40% on the dongle,
+# 59% at once on the cable, 78% after 14 minutes, 63% soon after unplugging), so a
+# pad on its cable isn't asked at all.
+ASKABLE = {(EIGHTBITDO, "2069")}
+ON_DONGLE = {(EIGHTBITDO, "2069")}
+ON_CABLE = {(EIGHTBITDO, "2066")}
+STATUS_QUERY = bytes((0x81, 0x85, 0xC0)).ljust(64, b"\0")
+ASK_EVERY = 55       # seconds
+MAX_FAILURES = 2     # then leave a pad alone until it is switched on again
+
+
+def status_level(reply):
+    if (len(reply) > 21 and reply[0] == 0x02 and reply[1] in (0x04, 0x05) and reply[4] == 0xC0
+            and reply[6] == 0x2E and 1 <= reply[21] <= 100):
+        return reply[21]
+    return None
+
+
+def status_serial(reply):
+    """The pad's own serial number, the one it has on a cable. A dongle's is another."""
+    serial = reply[26:32]
+    return serial.hex().upper() if len(serial) == 6 and any(serial) else ""
+
+
+def vendor_node(usb):
+    """The hidraw node of a pad's vendor channel (usage page 0xFFA0)."""
+    for node in glob.glob(os.path.join(SYSFS, "class", "hidraw", "hidraw*")):
+        try:
+            with open(os.path.join(node, "device", "report_descriptor"), "rb") as handle:
+                vendor = handle.read(5) == b"\x06\xa0\xff\x09\x01"
+        except OSError:
+            continue
+        if vendor and usb_device(node) == usb:
+            return os.path.join("/dev", os.path.basename(node))
+    return None
+
+
+def ask_status(usb, event):
+    """(level, the pad's own serial) or None."""
+    channel = vendor_node(usb)
+    if not channel:
+        return None
+    # The pad only serves this channel while its gamepad reports are being read,
+    # which xpad does only for an open event node. Without it the write stalls
+    # and the channel stays dead until the dongle is replugged.
+    gamepad = os.open(os.path.join(DEV, event), os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        fd = os.open(channel, os.O_RDWR | os.O_NONBLOCK)
+        try:
+            os.write(fd, STATUS_QUERY)
+            end = time.monotonic() + 0.6
+            while time.monotonic() < end:
+                if select.select([fd], [], [], max(0.0, end - time.monotonic()))[0]:
+                    reply = os.read(fd, 64)
+                    if status_level(reply) is not None:
+                        return status_level(reply), status_serial(reply)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(gamepad)
+    return None
+
+
+class Levels:
+    """Asks each pad about once a minute and remembers the answer in between."""
+
+    def __init__(self):
+        self.pads = {}
+
+    def get(self, usb, event):
+        # The kernel's input number is new every time a pad is switched on.
+        entry = self.pads.setdefault(usb, {"event": None})
+        if entry["event"] != event:
+            entry.update(event=event, level=None, serial="", at=0.0, failures=0)
+        if entry["failures"] < MAX_FAILURES and time.monotonic() - entry["at"] >= (ASK_EVERY if entry["level"] else 0):
+            try:
+                status = ask_status(usb, os.path.basename(event))
+            except OSError:
+                status = None
+            if status is None:
+                entry["failures"] += 1
+            else:
+                entry.update(level=status[0], serial=status[1], at=time.monotonic(), failures=0)
+        return entry["level"], entry["serial"]
+
+    def unanswered(self):
+        return any(entry.get("level") is None and entry.get("failures", 0) < MAX_FAILURES for entry in self.pads.values())
+
+
+def one_id(known, pad_id):
+    """A pad on its cable goes by the id it has on its dongle, once that is known."""
+    return known["pads"].get(pad_id, pad_id)
+
+
+def awake_pads(known, levels):
+    pads = []
+    for input_dir in glob.glob(os.path.join(SYSFS, "class", "input", "input*")):
+        # Steam Input's copies of real pads live under /devices/virtual/input/.
+        if "/devices/virtual/input/" in os.path.realpath(input_dir):
+            continue
+        keys = read(os.path.join(input_dir, "capabilities", "key"))
+        axes = read(os.path.join(input_dir, "capabilities", "abs"))
+        if not (has_bit(keys, BTN_SOUTH) or (has_bit(keys, BTN_JOYSTICK) and has_bit(axes, ABS_X))):
+            continue
+        events = sorted(os.path.basename(p) for p in glob.glob(os.path.join(input_dir, "event*")))
+        if not events:
+            continue
+
+        usb = usb_device(input_dir)
+        name = read(os.path.join(input_dir, "name"))
+        vendor = read(os.path.join(input_dir, "id", "vendor")).lower()
+        product = read(os.path.join(input_dir, "id", "product")).lower()
+        cable = (vendor, product) in ON_CABLE
+        uniq = read(os.path.join(input_dir, "uniq")).upper()
+        port, connection, led, player = "", "bluetooth", "", 0
+        if usb:
+            port = os.path.basename(usb)
+            serial = read(os.path.join(usb, "serial"))
+            name = read(os.path.join(usb, "product")) or name
+            pad_id = one_id(known, "usb:" + serial) if serial else "port:" + port
+            # Where the model doesn't tell, a port that once held an idle dongle does.
+            dongle = (vendor, product) in ON_DONGLE or known["ports"].get(port, {}).get("dongle") and not cable
+            connection = "dongle" if dongle else "usb"
+            led, player = light_for(usb)
+        else:
+            pad_id = "bt:" + uniq if uniq else "dev:" + name
+
+        battery = None
+        for supply in pad_supplies(input_dir):
+            reading = supply_reading(supply)
+            if reading["percent"] is not None:
+                battery = reading
+                break
+        if battery is None and cable:
+            battery = battery_of(None, charging=True)
+            known["levels"].pop(pad_id, None)   # what it had before charging is no longer true
+        elif battery is None and usb and (vendor, product) in ASKABLE:
+            level, own = levels.get(usb, os.path.join(input_dir, events[0]))
+            if level is not None:
+                battery = battery_of(level)
+                if own and "usb:" + own != pad_id:
+                    known["pads"]["usb:" + own] = pad_id
+        if battery and battery["percent"] is not None:
+            known["levels"][pad_id] = battery["percent"]
+        pads.append({
+            "id": pad_id, "state": "on", "name": tidy(name) or "Gamepad",
+            "brand": BRANDS.get(vendor, "other"), "model": vendor + ":" + product, "port": port, "connection": connection,
+            "node": events[0], "led": led, "light": player, "battery": battery,
+            "rumble": has_bit(read(os.path.join(input_dir, "capabilities", "ff")), FF_RUMBLE),
+            "order": int(re.sub(r"\D", "", os.path.basename(input_dir)) or 0),
+        })
+    pads.sort(key=lambda pad: pad.pop("order"))
+    return pads
+
+
+def sleeping_pads(known):
+    """8BitDo dongles whose pad is off: they come back on USB as a device called IDLE.
+
+    An idle dongle has no serial number, so which pad it belongs to is
+    remembered from the last time that USB port had one awake.
+    """
+    pads = []
+    for vendor_file in sorted(glob.glob(os.path.join(SYSFS, "bus", "usb", "devices", "*", "idVendor"))):
+        usb = os.path.dirname(vendor_file)
+        if read(vendor_file).lower() != EIGHTBITDO or read(os.path.join(usb, "product")).upper() != "IDLE":
+            continue
+        port = os.path.basename(usb)
+        last = known["ports"].get(port, {})
+        pad_id = one_id(known, last.get("id") or "port:" + port)
+        level = known["levels"].get(pad_id)
+        pads.append({
+            "id": pad_id, "state": "asleep", "name": last.get("name") or "8BitDo",
+            "brand": "8bitdo", "model": "", "port": port, "connection": "dongle", "node": "", "led": "", "light": 0,
+            "battery": None if level is None else battery_of(level), "rumble": False,
+        })
+    return pads
+
+
+def load_known():
+    try:
+        with open(STATE) as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    clean = {"ports": {}, "levels": {}, "pads": {}}   # pads: id on the cable -> id on the dongle
+    for port, entry in (data.get("ports") if isinstance(data.get("ports"), dict) else {}).items():
+        if isinstance(entry, dict):
+            clean["ports"][port] = {"id": str(entry.get("id") or "")[:120], "name": str(entry.get("name") or "")[:80],
+                                    "dongle": bool(entry.get("dongle"))}
+    for key, level in (data.get("levels") if isinstance(data.get("levels"), dict) else {}).items():
+        if isinstance(level, int) and 0 <= level <= 100:
+            clean["levels"][key] = level
+    for key, pad_id in (data.get("pads") if isinstance(data.get("pads"), dict) else {}).items():
+        if isinstance(pad_id, str) and pad_id:
+            clean["pads"][key[:120]] = pad_id[:120]
+    return clean
+
+
+def save_known(known):
+    try:
+        os.makedirs(os.path.dirname(STATE), exist_ok=True)
+        with open(STATE + ".tmp", "w") as handle:
+            json.dump(known, handle, sort_keys=True)
+        os.replace(STATE + ".tmp", STATE)
+    except OSError:
+        pass
+
+
+def snapshot(known, levels):
+    asleep = sleeping_pads(known)
+    for pad in asleep:
+        known["ports"].setdefault(pad["port"], {"id": "", "name": ""})["dongle"] = True
+    awake = awake_pads(known, levels)
+    for pad in awake:
+        if pad["port"] and pad["brand"] == "8bitdo" and tuple(pad["model"].split(":")) not in ON_CABLE:
+            entry = known["ports"].setdefault(pad["port"], {"dongle": False})
+            entry.update(id=pad["id"], name=pad["name"])
+    # A pad on its cable leaves its dongle idle: one pad, so one row.
+    wired = {pad["id"] for pad in awake if tuple(pad["model"].split(":")) in ON_CABLE}
+    return {"pads": [pad for pad in awake + asleep if pad["connection"] != "dongle" or pad["id"] not in wired]}
+
+
+def watch():
+    known = load_known()
+    levels = Levels()
+    last = None
+
+    def publish():
+        nonlocal last
+        before = json.dumps(known, sort_keys=True)
+        line = json.dumps(snapshot(known, levels), sort_keys=True)
+        if json.dumps(known, sort_keys=True) != before:
+            save_known(known)
+        if line != last:
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+            last = line
+
+    monitor = subprocess.Popen(
+        ["udevadm", "monitor", "--udev", "--subsystem-match=input", "--subsystem-match=power_supply",
+         "--subsystem-match=usb", "--subsystem-match=leds"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    signal.signal(signal.SIGTERM, lambda *_: (monitor.terminate(), sys.exit(0)))
+    fd = monitor.stdout.fileno()
+    publish()
+    poll_at = time.monotonic() + 60     # battery levels move without a udev event
+    due = None
+    try:
+        while True:
+            now = time.monotonic()
+            ready, _, _ = select.select([fd], [], [], max(0.0, min(poll_at, due or poll_at) - now))
+            now = time.monotonic()
+            if ready:
+                if not os.read(fd, 65536):
+                    return 1            # udevadm went away; the panel starts us again
+                # A waking 8BitDo re-enumerates several times within seconds, so
+                # wait until the bus has been quiet for a moment.
+                due = now + 1.5
+            elif due and now >= due or now >= poll_at:
+                publish()
+                due = now + 5 if levels.unanswered() else None
+                poll_at = now + 60
+    finally:
+        monitor.terminate()
+
+
+# ------------------------------------------------------------------ input
+
+
+def eviocgabs(axis):
+    return 2 << 30 | ABSINFO.size << 16 | ord("E") << 8 | 0x40 + axis
+
+
+def eviocgkey(size):
+    return 2 << 30 | size << 16 | ord("E") << 8 | 0x18
+
+
+class Pad:
+    """An open event node, with its axes under the names the panel uses."""
+
+    def __init__(self, node, flags=os.O_RDONLY):
+        if not re.fullmatch(r"event[0-9]{1,4}", node):
+            raise OSError("not an event node")
+        self.fd = os.open(os.path.join(DEV, node), flags | os.O_NONBLOCK)
+        present = {}
+        for axis in (ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_GAS, ABS_BRAKE, ABS_HAT0X, ABS_HAT0Y):
+            info = self.absinfo(axis)
+            if info and info[2] > info[1]:
+                present[axis] = info
+        self.ranges = {axis: (info[1], info[2]) for axis, info in present.items()}
+        # Xbox-style pads put the triggers on Z/RZ. Android-style ones put the
+        # right stick there and the triggers on BRAKE/GAS.
+        if ABS_RX in present or ABS_GAS not in present:
+            self.names = {ABS_Z: "lt", ABS_RZ: "rt", ABS_RX: "rx", ABS_RY: "ry"}
+        else:
+            self.names = {ABS_BRAKE: "lt", ABS_GAS: "rt", ABS_Z: "rx", ABS_RZ: "ry"}
+        self.names.update({ABS_X: "lx", ABS_Y: "ly", ABS_HAT0X: "hx", ABS_HAT0Y: "hy"})
+
+    def absinfo(self, axis):
+        try:
+            return ABSINFO.unpack(fcntl.ioctl(self.fd, eviocgabs(axis), bytes(ABSINFO.size)))
+        except OSError:
+            return None
+
+    def axis(self, code, value):
+        """(name, value) scaled to -1..1, or 0..1 for a trigger; None if it isn't one of ours."""
+        name = self.names.get(code)
+        if name is None or code not in self.ranges:
+            return None
+        if name in ("hx", "hy"):
+            return name, max(-1, min(1, value))
+        low, high = self.ranges[code]
+        part = max(0.0, min(1.0, (value - low) / (high - low)))
+        return name, round(part if name in ("lt", "rt") else part * 2 - 1, 3)
+
+    def axes(self):
+        out = {}
+        for code in self.ranges:
+            info = self.absinfo(code)
+            named = info and self.axis(code, info[0])
+            if named:
+                out[named[0]] = named[1]
+        return out
+
+    def keys(self):
+        size = 96   # KEY_MAX / 8
+        try:
+            data = fcntl.ioctl(self.fd, eviocgkey(size), bytes(size))
+        except OSError:
+            return {}
+        return {str(code): 1 for code in range(BTN_JOYSTICK, size * 8) if data[code // 8] >> (code % 8) & 1}
+
+    def read(self):
+        """Every queued event; an empty list when there are none. OSError once the pad is gone."""
+        out = []
+        while True:
+            try:
+                chunk = os.read(self.fd, EVENT.size * 64)
+            except BlockingIOError:
+                return out
+            if not chunk:
+                return out
+            out += [EVENT.unpack_from(chunk, at)[2:] for at in range(0, len(chunk) - EVENT.size + 1, EVENT.size)]
+            if len(out) > 4096:
+                return out
+
+
+def events(node):
+    try:
+        pad = Pad(node)
+    except OSError:
+        emit({"error": True})
+        return 1
+    emit({"ready": True, "k": pad.keys(), "a": pad.axes()})
+    keys, axes = {}, {}
+    sent = 0.0
+    while True:
+        # Presses go out at once, stick movement at most 30 times a second.
+        wait = max(0.0, sent + 0.033 - time.monotonic()) if axes else None
+        ready, _, _ = select.select([pad.fd], [], [], wait)
+        if ready:
+            try:
+                batch = pad.read()
+            except OSError:
+                emit({"error": True})
+                return 0
+            for kind, code, value in batch:
+                if kind == EV_KEY and value in (0, 1):
+                    # A press and release in one batch must still show as a press.
+                    if keys.get(str(code)) == 1 and value == 0:
+                        emit({"k": keys})
+                        keys = {}
+                    keys[str(code)] = value
+                elif kind == EV_ABS:
+                    named = pad.axis(code, value)
+                    if named:
+                        axes[named[0]] = named[1]
+        if keys or axes and time.monotonic() - sent >= 0.033:
+            emit({key: value for key, value in (("k", keys), ("a", axes)) if value})
+            keys, axes = {}, {}
+            sent = time.monotonic()
+
+
+# ---------------------------------------------------------------- actions
+
+
+def rumble(node):
+    pad = Pad(node, os.O_RDWR)
+    # struct ff_effect: type, id, direction, trigger{button, interval},
+    # replay{length, delay}, padding, then rumble{strong, weak} in a 32-byte union.
+    effect = bytearray(struct.pack("HhHHHHHxxHH28x", FF_RUMBLE, -1, 0, 0, 0, 250, 0, 0xC000, 0xC000))
+    fcntl.ioctl(pad.fd, 1 << 30 | len(effect) << 16 | ord("E") << 8 | 0x80, effect)
+    effect_id = struct.unpack_from("h", effect, 2)[0]
+    for _ in range(2):
+        os.write(pad.fd, EVENT.pack(0, 0, EV_FF, effect_id, 1))
+        time.sleep(0.4)
+    return 0
+
+
+def light(led, player):
+    if not re.fullmatch(r"xpad[0-9]{1,3}", led) or player not in ("1", "2", "3", "4"):
+        return 2
+    # logind lets the active session set LEDs, so this needs no udev rule.
+    # xpad's values 6 to 9 light player 1 to 4 steadily.
+    return subprocess.run(
+        ["busctl", "--system", "call", "org.freedesktop.login1", "/org/freedesktop/login1/session/auto",
+         "org.freedesktop.login1.Session", "SetBrightness", "ssu", "leds", led, str(int(player) + 5)],
+        stdout=subprocess.DEVNULL, timeout=5).returncode
+
+
+def main(argv):
+    command, args = (argv[1] if len(argv) > 1 else ""), argv[2:]
+    if command == "watch" and not args:
+        return watch()
+    if command == "events" and len(args) == 1:
+        return events(args[0])
+    if command == "rumble" and len(args) == 1:
+        return rumble(args[0])
+    if command == "light" and len(args) == 2:
+        return light(*args)
+    sys.stderr.write(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    try:
+        sys.exit(main(sys.argv))
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except OSError as error:
+        sys.stderr.write("controllers: %s\n" % error)
+        sys.exit(1)
