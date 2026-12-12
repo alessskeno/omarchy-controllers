@@ -2,6 +2,7 @@
 import importlib.machinery
 import importlib.util
 import os
+import stat
 import struct
 import sys
 import tempfile
@@ -29,8 +30,8 @@ class FakeSys(unittest.TestCase):
 
     answer = None   # or (level, the pad's own serial)
 
-    def ask(self, usb, event):
-        self.asked.append(event)
+    def ask(self, usb, node):
+        self.asked.append(node)
         return self.answer
 
     def tearDown(self):
@@ -67,7 +68,7 @@ class FakeSys(unittest.TestCase):
         self.pad("1-9", 58, "event12", "xpad0")
         on = helper.snapshot(self.known, self.levels)["pads"]
         self.assertEqual([(p["id"], p["name"], p["state"], p["node"], p["led"], p["light"], p["rumble"]) for p in on],
-                         [("usb:D1D1", "8BitDo Ultimate 3C+", "on", "event12", "xpad0", 2, True)])
+                         [("usb:D1D1", "8BitDo Ultimate 3C+", "on", "input58/event12", "xpad0", 2, True)])
         self.assertIsNone(on[0]["battery"])
         self.assertEqual(on[0]["model"], "2dc8:2069")
         self.assertEqual(on[0]["connection"], "dongle")   # known by its model, before it was ever idle
@@ -89,7 +90,7 @@ class FakeSys(unittest.TestCase):
         for _ in range(3):
             pad = helper.snapshot(self.known, self.levels)["pads"][0]
             self.assertEqual(pad["battery"], helper.battery_of(44))
-        self.assertEqual(self.asked, ["event12"])
+        self.assertEqual(self.asked, ["input58/event12"])
         self.known["ports"]["1-8"] = {"id": "usb:D1D1", "name": "8BitDo", "dongle": True}
         self.dongle("1-8", "IDLE")
         asleep = helper.snapshot(self.known, self.levels)["pads"][1]
@@ -151,6 +152,66 @@ class FakeSys(unittest.TestCase):
         self.write("state", **{"known.json": '{"ports": [1], "levels": {"a": 900, "b": "x", "c": 7}, "pads": {"a": 1, "b": "usb:c"}}'})
         self.assertEqual(helper.load_known(), {"ports": {}, "levels": {"c": 7}, "pads": {"b": "usb:c"}})
 
+    def test_state_is_private_and_bounded(self):
+        folder = os.path.dirname(helper.STATE)
+        os.makedirs(folder, mode=0o755)
+        self.write("state", **{"known.json": '{"levels": {"a": 5}}'})
+        os.chmod(helper.STATE, 0o644)
+        os.symlink("/dev/null", helper.STATE + ".tmp")   # the old, guessable name is no longer used
+        known = helper.load_known()
+        self.assertEqual(known["levels"], {"a": 5})
+        helper.save_known(known)
+        self.assertEqual(stat.S_IMODE(os.stat(folder).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(helper.STATE).st_mode), 0o600)
+        self.assertEqual(sorted(os.listdir(folder)), ["known.json", "known.json.tmp"])   # nothing staged is left
+        self.assertEqual(helper.load_known(), known)
+
+        empty = {"ports": {}, "levels": {}, "pads": {}}
+        for text in ('{"levels": {"a": 5}}' + " " * helper.STATE_LIMIT, "[" * 60000):
+            self.write("state", **{"known.json": text})
+            self.assertEqual(helper.load_known(), empty)
+        os.unlink(helper.STATE)
+        os.symlink("/dev/zero", helper.STATE)
+        self.assertEqual(helper.load_known(), empty)
+
+    def stand_in(self, number, event, keys):
+        """/dev/null plays the event node: its sysfs entry says which device is behind it."""
+        base = "devices/pci/input/input%d" % number
+        self.write(base, capabilities__key=keys, capabilities__abs="3003f")
+        self.write(base + "/" + event, dev="1:3")
+        link = os.path.join(self.tmp.name, "dev", "char", "1:3")
+        if os.path.lexists(link):
+            os.unlink(link)
+        self.link("dev/char/1:3", base + "/" + event)
+        helper.DEV = os.path.join(self.tmp.name, "nodes")
+        if not os.path.lexists(os.path.join(helper.DEV, event)):
+            os.makedirs(helper.DEV, exist_ok=True)
+            os.symlink("/dev/null", os.path.join(helper.DEV, event))
+
+    def test_a_reused_event_number_is_refused(self):
+        self.stand_in(58, "event12", XPAD_KEYS)
+        os.close(helper.open_pad("input58/event12", os.O_RDONLY))
+        self.stand_in(59, "event12", XPAD_KEYS)      # another pad took the number
+        with self.assertRaises(OSError):
+            helper.open_pad("input58/event12", os.O_RDONLY)
+        os.close(helper.open_pad("input59/event12", os.O_RDONLY))
+        self.stand_in(60, "event12", ASROCK_KEYS)    # right name, but not a pad
+        for use in (helper.Pad, helper.rumble, lambda node: helper.open_pad(node, os.O_RDONLY)):
+            with self.assertRaises(OSError):
+                use("input60/event12")
+
+    def test_the_battery_query_only_goes_to_the_pads_own_channel(self):
+        self.dongle("1-9", "8BitDo Ultimate 3C+ Wireless Controller", "D1D1")
+        usb = os.path.realpath(os.path.join(self.tmp.name, "devices/usb1/1-9"))
+        for name, start in (("hidraw3", b"\x06\xa0\xff\x09\x01"), ("hidraw4", b"\x05\x01\x09\x06\xa1")):
+            device = os.path.join(usb, "1-9:1.1", "hidraw", name, "device")
+            os.makedirs(device)
+            with open(os.path.join(device, "report_descriptor"), "wb") as handle:
+                handle.write(start)
+        self.assertTrue(helper.is_vendor_channel(os.path.join(usb, "1-9:1.1", "hidraw", "hidraw3"), usb))
+        self.assertFalse(helper.is_vendor_channel(os.path.join(usb, "1-9:1.1", "hidraw", "hidraw4"), usb))
+        self.assertFalse(helper.is_vendor_channel(os.path.join(usb, "1-9:1.1", "hidraw", "hidraw3"), usb + "0"))
+
 
 class Input(unittest.TestCase):
     def pad(self, names, ranges):
@@ -166,11 +227,34 @@ class Input(unittest.TestCase):
         self.assertIsNone(pad.axis(40, 1))
 
     def test_only_event_nodes_and_xpad_lights(self):
-        for node in ("../mem", "event", "js0", "event1/../x"):
+        for node in ("../mem", "event", "js0", "event12", "input1/../event1", "input1/event1/x", "input1/mem"):
             with self.assertRaises(OSError):
                 helper.Pad(node)
         self.assertEqual(helper.light("input3::capslock", "1"), 2)
         self.assertEqual(helper.light("xpad0", "9"), 2)
+
+    def test_only_pad_buttons_leave_the_helper(self):
+        sent, batches = [], [[(1, 30, 1), (1, 0x130, 1), (1, 272, 1)], [(1, 28, 1), (1, 167, 1), (1, 0x130, 0)]]
+
+        class Fake:
+            fd = os.open(os.devnull, os.O_RDONLY)
+            keys = axes = staticmethod(dict)
+
+            def read(self):
+                if not batches:
+                    raise OSError
+                return batches.pop(0)
+
+        pad, emit = helper.Pad, helper.emit
+        helper.Pad, helper.emit = lambda node: Fake(), lambda value: sent.append(dict(value, k=dict(value.get("k", {}))))
+        try:
+            helper.events("input58/event12")
+        finally:
+            helper.Pad, helper.emit = pad, emit
+            os.close(Fake.fd)
+        self.assertEqual([line["k"] for line in sent if line["k"]], [{"304": 1}, {"167": 1, "304": 0}])
+        for code in (1, 28, 30, 57, 113, 194, 272, 0x14A):   # keys, mouse buttons, touch
+            self.assertNotIn(code, helper.PAD_BUTTONS)
 
     def test_status_reply(self):
         reply = bytes.fromhex("02050000c0002e00480b2e0000000000000066" "20002c66").ljust(64, b"\0")  # from a 3C+

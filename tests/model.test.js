@@ -65,6 +65,14 @@ for (const layout of [L.GENERIC].concat(Object.values(L.LAYOUTS))) {
   }
 }
 
+// The helper passes on every button that the panel has a name for.
+const source = fs.readFileSync(path.join(__dirname, "..", "bin", "controllers"), "utf8")
+const spans = [...source.match(/PAD_BUTTONS = .*/)[0].replace("BTN_JOYSTICK", "0x120").matchAll(/range\((\w+), (\w+)\)/g)]
+assert.strictEqual(spans.length, 4)
+for (const brand of ["playstation", "xbox", "nintendo", "8bitdo", "other"])
+  for (const code of Object.keys(M.labels(brand)).map(Number))
+    assert.ok(code === 167 || spans.some(([, from, to]) => code >= Number(from) && code < Number(to)), brand + " " + code)
+
 // Every body is the same on both sides and stays inside its box.
 for (const layout of Object.values(L.LAYOUTS)) {
   const ends = layout.outline.slice(2, -2).split(" C ").map((c) => c.split(" ").slice(-2).map(Number))

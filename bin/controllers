@@ -2,9 +2,13 @@
 """Helper for the alessskeno.controllers Omarchy plugin.
 
   controllers watch              print pads as one JSON line, again on every change
-  controllers events NODE        stream button and stick state of /dev/input/NODE
+  controllers events NODE        stream a pad's button and stick state
   controllers rumble NODE        buzz a pad twice
   controllers light LED PLAYER   light player number 1-4 on an xpad LED
+
+NODE is what `watch` prints, like input58/event12. The kernel hands a freed event
+number to the next device, but never an input number while it runs, so a pad that
+left can't be mistaken for whatever took its place.
 
 Needs no root and no network. It never grabs a pad, so games keep every press.
 Pad detection and the event stream follow avb7/omarchy-controller (MIT, see
@@ -19,9 +23,11 @@ import os
 import re
 import select
 import signal
+import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 SYSFS = "/sys"
@@ -34,6 +40,11 @@ BTN_JOYSTICK, BTN_SOUTH = 0x120, 0x130
 ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_GAS, ABS_BRAKE = 0, 1, 2, 3, 4, 5, 9, 10
 ABS_HAT0X, ABS_HAT0Y = 16, 17
 FF_RUMBLE = 0x50
+
+# The only buttons that leave this helper: numbered, joystick and gamepad ones, the
+# d-pad and grips, "trigger happy" extras, and the Xbox Share button, which is sent
+# as KEY_RECORD. No other key, whatever else a device may have.
+PAD_BUTTONS = frozenset([167, *range(0x100, 0x10A), *range(BTN_JOYSTICK, 0x140), *range(0x220, 0x228), *range(0x2C0, 0x2E8)])
 
 EIGHTBITDO = "2dc8"
 BRANDS = {"054c": "playstation", "045e": "xbox", "057e": "nintendo", "28de": "steam", EIGHTBITDO: "8bitdo"}
@@ -79,6 +90,30 @@ def usb_device(path):
             return path
         path = os.path.dirname(path)
     return None
+
+
+def sysfs_of(fd):
+    """The sysfs directory of the device behind an open file, whatever name opened it."""
+    number = os.fstat(fd).st_rdev
+    return os.path.realpath(os.path.join(SYSFS, "dev", "char", "%d:%d" % (os.major(number), os.minor(number))))
+
+
+def is_pad(input_dir):
+    keys = read(os.path.join(input_dir, "capabilities", "key"))
+    axes = read(os.path.join(input_dir, "capabilities", "abs"))
+    return has_bit(keys, BTN_SOUTH) or (has_bit(keys, BTN_JOYSTICK) and has_bit(axes, ABS_X))
+
+
+def open_pad(node, flags):
+    """Opens a pad by its "input58/event12" and makes sure that is what was opened."""
+    if not re.fullmatch(r"input[0-9]{1,9}/event[0-9]{1,4}", node):
+        raise OSError("not a pad's node")
+    fd = os.open(os.path.join(DEV, os.path.basename(node)), flags | os.O_NONBLOCK | os.O_CLOEXEC)
+    found = sysfs_of(fd)
+    if not found.endswith("/" + node) or not is_pad(os.path.dirname(found)):
+        os.close(fd)
+        raise OSError("another device is there now")
+    return fd
 
 
 def tidy(name):
@@ -156,20 +191,23 @@ def status_serial(reply):
     return serial.hex().upper() if len(serial) == 6 and any(serial) else ""
 
 
+def is_vendor_channel(hidraw, usb):
+    """Whether a hidraw sysfs directory is this pad's vendor channel (usage page 0xFFA0)."""
+    try:
+        with open(os.path.join(hidraw, "device", "report_descriptor"), "rb") as handle:
+            return handle.read(5) == b"\x06\xa0\xff\x09\x01" and usb_device(hidraw) == usb
+    except OSError:
+        return False
+
+
 def vendor_node(usb):
-    """The hidraw node of a pad's vendor channel (usage page 0xFFA0)."""
-    for node in glob.glob(os.path.join(SYSFS, "class", "hidraw", "hidraw*")):
-        try:
-            with open(os.path.join(node, "device", "report_descriptor"), "rb") as handle:
-                vendor = handle.read(5) == b"\x06\xa0\xff\x09\x01"
-        except OSError:
-            continue
-        if vendor and usb_device(node) == usb:
-            return os.path.join("/dev", os.path.basename(node))
+    for hidraw in glob.glob(os.path.join(SYSFS, "class", "hidraw", "hidraw*")):
+        if is_vendor_channel(hidraw, usb):
+            return os.path.join("/dev", os.path.basename(hidraw))
     return None
 
 
-def ask_status(usb, event):
+def ask_status(usb, node):
     """(level, the pad's own serial) or None."""
     channel = vendor_node(usb)
     if not channel:
@@ -177,10 +215,13 @@ def ask_status(usb, event):
     # The pad only serves this channel while its gamepad reports are being read,
     # which xpad does only for an open event node. Without it the write stalls
     # and the channel stays dead until the dongle is replugged.
-    gamepad = os.open(os.path.join(DEV, event), os.O_RDONLY | os.O_NONBLOCK)
+    gamepad = open_pad(node, os.O_RDONLY)
     try:
-        fd = os.open(channel, os.O_RDWR | os.O_NONBLOCK)
+        fd = os.open(channel, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
         try:
+            # hidraw numbers are handed on as well: never write to another device.
+            if not is_vendor_channel(sysfs_of(fd), usb):
+                return None
             os.write(fd, STATUS_QUERY)
             end = time.monotonic() + 0.6
             while time.monotonic() < end:
@@ -201,14 +242,14 @@ class Levels:
     def __init__(self):
         self.pads = {}
 
-    def get(self, usb, event):
-        # The kernel's input number is new every time a pad is switched on.
-        entry = self.pads.setdefault(usb, {"event": None})
-        if entry["event"] != event:
-            entry.update(event=event, level=None, serial="", at=0.0, failures=0)
+    def get(self, usb, node):
+        # A pad's node is new every time it is switched on.
+        entry = self.pads.setdefault(usb, {"node": None})
+        if entry["node"] != node:
+            entry.update(node=node, level=None, serial="", at=0.0, failures=0)
         if entry["failures"] < MAX_FAILURES and time.monotonic() - entry["at"] >= (ASK_EVERY if entry["level"] else 0):
             try:
-                status = ask_status(usb, os.path.basename(event))
+                status = ask_status(usb, node)
             except OSError:
                 status = None
             if status is None:
@@ -232,13 +273,12 @@ def awake_pads(known, levels):
         # Steam Input's copies of real pads live under /devices/virtual/input/.
         if "/devices/virtual/input/" in os.path.realpath(input_dir):
             continue
-        keys = read(os.path.join(input_dir, "capabilities", "key"))
-        axes = read(os.path.join(input_dir, "capabilities", "abs"))
-        if not (has_bit(keys, BTN_SOUTH) or (has_bit(keys, BTN_JOYSTICK) and has_bit(axes, ABS_X))):
+        if not is_pad(input_dir):
             continue
         events = sorted(os.path.basename(p) for p in glob.glob(os.path.join(input_dir, "event*")))
         if not events:
             continue
+        node = os.path.basename(input_dir) + "/" + events[0]
 
         usb = usb_device(input_dir)
         name = read(os.path.join(input_dir, "name"))
@@ -269,7 +309,7 @@ def awake_pads(known, levels):
             battery = battery_of(None, charging=True)
             known["levels"].pop(pad_id, None)   # what it had before charging is no longer true
         elif battery is None and usb and (vendor, product) in ASKABLE:
-            level, own = levels.get(usb, os.path.join(input_dir, events[0]))
+            level, own = levels.get(usb, node)
             if level is not None:
                 battery = battery_of(level)
                 if own and "usb:" + own != pad_id:
@@ -279,7 +319,7 @@ def awake_pads(known, levels):
         pads.append({
             "id": pad_id, "state": "on", "name": tidy(name) or "Gamepad",
             "brand": BRANDS.get(vendor, "other"), "model": vendor + ":" + product, "port": port, "connection": connection,
-            "node": events[0], "led": led, "light": player, "battery": battery,
+            "node": node, "led": led, "light": player, "battery": battery,
             "rumble": has_bit(read(os.path.join(input_dir, "capabilities", "ff")), FF_RUMBLE),
             "order": int(re.sub(r"\D", "", os.path.basename(input_dir)) or 0),
         })
@@ -310,12 +350,22 @@ def sleeping_pads(known):
     return pads
 
 
+# What is remembered holds serial numbers, so only the user may read it. It stays
+# far below this size; a larger file isn't ours and is ignored.
+STATE_LIMIT = 64 * 1024
+
+
 def load_known():
+    data = {}
     try:
-        with open(STATE) as handle:
-            data = json.load(handle)
-    except (OSError, ValueError):
-        data = {}
+        fd = os.open(STATE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with open(fd, "rb") as handle:
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                raw = handle.read(STATE_LIMIT + 1)
+                if len(raw) <= STATE_LIMIT:
+                    data = json.loads(raw)
+    except (OSError, ValueError, RecursionError):
+        pass
     if not isinstance(data, dict):
         data = {}
     clean = {"ports": {}, "levels": {}, "pads": {}}   # pads: id on the cable -> id on the dongle
@@ -333,13 +383,23 @@ def load_known():
 
 
 def save_known(known):
+    raw = json.dumps(known, sort_keys=True).encode()
+    if len(raw) > STATE_LIMIT:
+        return
+    folder, staged = os.path.dirname(STATE), None
     try:
-        os.makedirs(os.path.dirname(STATE), exist_ok=True)
-        with open(STATE + ".tmp", "w") as handle:
-            json.dump(known, handle, sort_keys=True)
-        os.replace(STATE + ".tmp", STATE)
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        os.chmod(folder, 0o700)   # 1.0.1 and older left it open to others
+        fd, staged = tempfile.mkstemp(dir=folder)   # a new file with a random name, mode 0600
+        with open(fd, "wb") as handle:
+            handle.write(raw)
+        os.replace(staged, STATE)
     except OSError:
-        pass
+        if staged:
+            try:
+                os.unlink(staged)
+            except OSError:
+                pass
 
 
 def snapshot(known, levels):
@@ -358,6 +418,7 @@ def snapshot(known, levels):
 
 def watch():
     known = load_known()
+    save_known(known)   # so a file an older version left readable is closed at once
     levels = Levels()
     last = None
 
@@ -415,9 +476,7 @@ class Pad:
     """An open event node, with its axes under the names the panel uses."""
 
     def __init__(self, node, flags=os.O_RDONLY):
-        if not re.fullmatch(r"event[0-9]{1,4}", node):
-            raise OSError("not an event node")
-        self.fd = os.open(os.path.join(DEV, node), flags | os.O_NONBLOCK)
+        self.fd = open_pad(node, flags)
         present = {}
         for axis in (ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_GAS, ABS_BRAKE, ABS_HAT0X, ABS_HAT0Y):
             info = self.absinfo(axis)
@@ -464,7 +523,7 @@ class Pad:
             data = fcntl.ioctl(self.fd, eviocgkey(size), bytes(size))
         except OSError:
             return {}
-        return {str(code): 1 for code in range(BTN_JOYSTICK, size * 8) if data[code // 8] >> (code % 8) & 1}
+        return {str(code): 1 for code in sorted(PAD_BUTTONS) if data[code // 8] >> (code % 8) & 1}
 
     def read(self):
         """Every queued event; an empty list when there are none. OSError once the pad is gone."""
@@ -501,7 +560,7 @@ def events(node):
                 emit({"error": True})
                 return 0
             for kind, code, value in batch:
-                if kind == EV_KEY and value in (0, 1):
+                if kind == EV_KEY and code in PAD_BUTTONS and value in (0, 1):
                     # A press and release in one batch must still show as a press.
                     if keys.get(str(code)) == 1 and value == 0:
                         emit({"k": keys})

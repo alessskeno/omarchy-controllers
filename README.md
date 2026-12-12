@@ -74,9 +74,9 @@ The second line deletes the last known battery levels and which dongle belongs t
 
 ## What it touches
 
-- Reads controllers from `/sys` and `/dev/input`.
+- Reads controllers from `/sys` and `/dev/input`. Each time it opens one it checks that it is still the controller you chose, and it passes on controller buttons and sticks only, no other keys.
 - Sends a controller three things only: rumble, its player light (through logind), and the 8BitDo battery query about once a minute.
-- Saves nicknames, lights and back buttons with the widget's own settings in `~/.config/omarchy/shell.json`, and the file above.
+- Saves nicknames, lights and back buttons with the widget's own settings in `~/.config/omarchy/shell.json`, and the file above, which only you can read.
 - Uses no network and needs no root.
 
 ## Development
