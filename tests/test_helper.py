@@ -1,11 +1,13 @@
 """python3 -m unittest discover -s tests"""
 import importlib.machinery
 import importlib.util
+import json
 import os
 import stat
 import struct
 import sys
 import tempfile
+import time
 import unittest
 
 sys.dont_write_bytecode = True
@@ -211,6 +213,52 @@ class FakeSys(unittest.TestCase):
         self.assertTrue(helper.is_vendor_channel(os.path.join(usb, "1-9:1.1", "hidraw", "hidraw3"), usb))
         self.assertFalse(helper.is_vendor_channel(os.path.join(usb, "1-9:1.1", "hidraw", "hidraw4"), usb))
         self.assertFalse(helper.is_vendor_channel(os.path.join(usb, "1-9:1.1", "hidraw", "hidraw3"), usb + "0"))
+
+    def test_two_watchers_share_one_battery_query(self):
+        self.answer = (44, "0A0B0C0D0E0F")
+        self.dongle("1-9", "8BitDo Ultimate 3C+ Wireless Controller", "D1D1")
+        self.pad("1-9", 58, "event12", "xpad0")
+        pad1 = helper.snapshot(self.known, helper.Levels())["pads"][0]
+        pad2 = helper.snapshot(helper.load_known(), helper.Levels())["pads"][0]
+        self.assertEqual(pad1["battery"], helper.battery_of(44))
+        self.assertEqual(pad2["battery"], helper.battery_of(44))
+        self.assertEqual(self.asked, ["input58/event12"])
+        self.assertEqual(stat.S_IMODE(os.stat(helper._cache_path()).st_mode), 0o600)
+
+    def test_second_watcher_backs_off_after_other_process_failure(self):
+        self.dongle("1-9", "8BitDo Ultimate 3C+ Wireless Controller", "D1D1")
+        self.pad("1-9", 58, "event12", "xpad0")
+        usb = os.path.realpath(os.path.join(self.tmp.name, "devices/usb1/1-9"))
+        lock_path = helper._cache_path()
+        os.makedirs(os.path.dirname(lock_path), mode=0o700, exist_ok=True)
+        with open(lock_path, "w") as handle:
+            json.dump({
+                usb: {
+                    "node": "input58/event12",
+                    "level": None,
+                    "serial": "",
+                    "at": time.monotonic(),
+                    "failures": 1,
+                    "pid": -1,
+                }
+            }, handle)
+        levels = helper.Levels()
+        pad = helper.snapshot(self.known, levels)["pads"][0]
+        self.assertIsNone(pad["battery"])
+        self.assertEqual(self.asked, [])
+        self.assertTrue(levels.unanswered())
+
+    def test_status_lock_refuses_symlink(self):
+        self.answer = (44, "0A0B0C0D0E0F")
+        self.dongle("1-9", "8BitDo Ultimate 3C+ Wireless Controller", "D1D1")
+        self.pad("1-9", 58, "event12", "xpad0")
+        lock_path = helper._cache_path()
+        os.makedirs(os.path.dirname(lock_path), mode=0o700, exist_ok=True)
+        os.symlink("/dev/null", lock_path)
+        pad = helper.snapshot(self.known, self.levels)["pads"][0]
+        self.assertEqual(pad["battery"], helper.battery_of(44))
+        self.assertTrue(os.path.islink(lock_path))
+        self.assertEqual(os.readlink(lock_path), "/dev/null")
 
 
 class Input(unittest.TestCase):

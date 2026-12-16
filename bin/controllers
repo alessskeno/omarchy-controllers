@@ -176,6 +176,8 @@ ON_CABLE = {(EIGHTBITDO, "2066")}
 STATUS_QUERY = bytes((0x81, 0x85, 0xC0)).ljust(64, b"\0")
 ASK_EVERY = 55       # seconds
 MAX_FAILURES = 2     # then leave a pad alone until it is switched on again
+QUERY_RETRY = 4      # seconds before another watcher retries a failed query
+CACHE_LIMIT = 32     # maximum USB ports kept in the shared status cache
 
 
 def status_level(reply):
@@ -236,26 +238,135 @@ def ask_status(usb, node):
     return None
 
 
+def _cache_path():
+    return os.path.join(os.path.dirname(STATE), "status.lock")
+
+
+def _read_cache(fd):
+    os.lseek(fd, 0, os.SEEK_SET)
+    chunks = []
+    total = 0
+    while total <= STATE_LIMIT:
+        chunk = os.read(fd, min(4096, STATE_LIMIT + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    raw = b"".join(chunks)
+    if not raw or len(raw) > STATE_LIMIT:
+        return {}
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    clean = {}
+    for usb, entry in data.items():
+        if not isinstance(usb, str) or not usb or len(usb) > 512 or not isinstance(entry, dict):
+            continue
+        node = entry.get("node")
+        level = entry.get("level")
+        serial = entry.get("serial")
+        at = entry.get("at")
+        failures = entry.get("failures")
+        pid = entry.get("pid")
+        if not isinstance(node, str) or not isinstance(serial, str):
+            continue
+        if level is not None and (not isinstance(level, int) or isinstance(level, bool) or not 1 <= level <= 100):
+            continue
+        if not isinstance(at, (int, float)) or isinstance(at, bool):
+            continue
+        if not isinstance(failures, int) or isinstance(failures, bool) or not 0 <= failures <= MAX_FAILURES:
+            continue
+        if not isinstance(pid, int) or isinstance(pid, bool):
+            continue
+        clean[usb] = {
+            "node": node, "level": level, "serial": serial,
+            "at": float(at), "failures": failures, "pid": pid,
+        }
+    return clean
+
+
+def _write_cache(fd, cache):
+    if len(cache) > CACHE_LIMIT:
+        newest = sorted(cache.items(), key=lambda item: item[1].get("at", 0.0), reverse=True)[:CACHE_LIMIT]
+        cache = dict(newest)
+    raw = json.dumps(cache, sort_keys=True).encode()
+    if len(raw) > STATE_LIMIT:
+        return
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.ftruncate(fd, 0)
+    view = memoryview(raw)
+    written = 0
+    while written < len(raw):
+        written += os.write(fd, view[written:])
+
+
 class Levels:
     """Asks each pad about once a minute and remembers the answer in between."""
 
     def __init__(self):
         self.pads = {}
 
-    def get(self, usb, node):
-        # A pad's node is new every time it is switched on.
-        entry = self.pads.setdefault(usb, {"node": None})
-        if entry["node"] != node:
-            entry.update(node=node, level=None, serial="", at=0.0, failures=0)
-        if entry["failures"] < MAX_FAILURES and time.monotonic() - entry["at"] >= (ASK_EVERY if entry["level"] else 0):
+    def _query_unlocked(self, entry, usb, node, now):
+        changed = False
+        if entry.get("node") != node:
+            entry.update(node=node, level=None, serial="", at=0.0, failures=0, pid=0)
+            changed = True
+        fresh = entry["level"] is not None and 0.0 <= now - entry["at"] < ASK_EVERY
+        other_recent_fail = (
+            entry["level"] is None
+            and entry["failures"] > 0
+            and entry.get("pid") != os.getpid()
+            and 0.0 <= now - entry["at"] < QUERY_RETRY
+        )
+        if not fresh and not other_recent_fail and entry["failures"] < MAX_FAILURES:
             try:
                 status = ask_status(usb, node)
             except OSError:
                 status = None
+            stamp = time.monotonic()
             if status is None:
-                entry["failures"] += 1
+                entry.update(at=stamp, failures=entry["failures"] + 1, pid=os.getpid())
             else:
-                entry.update(level=status[0], serial=status[1], at=time.monotonic(), failures=0)
+                entry.update(level=status[0], serial=status[1], at=stamp, failures=0, pid=os.getpid())
+            changed = True
+        return changed
+
+    def get(self, usb, node):
+        # A pad's node is new every time it is switched on.
+        entry = self.pads.setdefault(usb, {"node": None})
+        now = time.monotonic()
+        if entry.get("node") == node and entry.get("level") is not None and 0.0 <= now - entry.get("at", 0.0) < ASK_EVERY:
+            return entry["level"], entry["serial"]
+        lock_path = _cache_path()
+        folder = os.path.dirname(lock_path)
+        fd = None
+        try:
+            os.makedirs(folder, mode=0o700, exist_ok=True)
+            os.chmod(folder, 0o700)
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("status lock is not a regular file")
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            cache = _read_cache(fd)
+            shared = cache.get(usb)
+            if shared and shared.get("node") == node:
+                entry.update(shared)
+            if self._query_unlocked(entry, usb, node, time.monotonic()):
+                cache[usb] = dict(entry)
+                _write_cache(fd, cache)
+        except OSError:
+            self._query_unlocked(entry, usb, node, time.monotonic())
+        finally:
+            if fd is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                os.close(fd)
         return entry["level"], entry["serial"]
 
     def unanswered(self):
@@ -269,7 +380,7 @@ def one_id(known, pad_id):
 
 def awake_pads(known, levels):
     pads = []
-    for input_dir in glob.glob(os.path.join(SYSFS, "class", "input", "input*")):
+    for input_dir in sorted(glob.glob(os.path.join(SYSFS, "class", "input", "input*"))):
         # Steam Input's copies of real pads live under /devices/virtual/input/.
         if "/devices/virtual/input/" in os.path.realpath(input_dir):
             continue
